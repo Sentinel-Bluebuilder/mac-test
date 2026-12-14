@@ -1,0 +1,52 @@
+name: mac
+on: workflow_dispatch
+permissions:
+  statuses: write
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      VM: ${{ secrets.VM }}
+      SRV: ${{ secrets.SRV }}
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: access
+        env:
+          VMKEY: ${{ secrets.VMKEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (umask 077; printf '%s\n' "$VMKEY" > ~/vmkey)
+          mkdir -p ~/.ssh ~/log; printf 'StrictHostKeyChecking accept-new\nConnectTimeout 10\nLogLevel QUIET\n' >> ~/.ssh/config
+          IP=$(curl -s4 https://api.ipify.org)
+          gh api repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA -f state=pending -f context=ip-$GITHUB_RUN_ID -f description=$IP > /dev/null
+          for i in $(seq 1 60); do ssh -i ~/vmkey tester@$VM true < /dev/null && ssh -i ~/vmkey tester@$SRV true < /dev/null && echo reachable && exit 0; sleep 10; done
+          echo "not reachable"; exit 1
+      - name: build
+        run: |
+          exec > ~/log/build.txt 2>&1
+          set -e
+          scp -q -i ~/vmkey tester@$VM:src3.tgz ~/
+          mkdir ~/snm ~/rig; tar xzf ~/src3.tgz -C ~/snm; cd ~/snm
+          npm ci --no-audit --no-fund
+          [ -d node_modules/electron/dist ] || node node_modules/electron/install.js
+          cp -R tests/e2e/wallets/. ~/rig/
+          security create-keychain -p x t.keychain; security default-keychain -s t.keychain; security unlock-keychain -p x t.keychain; security set-keychain-settings t.keychain
+          export SNM_PROJECT=$HOME/snm/; cd ~/rig; bash build.sh
+      - name: wallets
+        timeout-minutes: 30
+        run: |
+          export SNM_PROJECT=$HOME/snm/; cd ~/rig; node a.mjs > ~/log/a.txt 2>&1
+      - name: server
+        if: always()
+        timeout-minutes: 60
+        run: |
+          export SNM_PROJECT=$HOME/snm/ NO_BOND=1; cd ~/rig
+          (for i in $(seq 1 60); do sleep 5; A=$(node -p 'require("./wallets.json").R?.address ?? ""' 2>/dev/null); [ -n "$A" ] && echo "$A" | ssh -i ~/vmkey tester@$VM "cat > mac-addr-$GITHUB_RUN_ID" && break; done) > /dev/null 2>&1 &
+          node r.mjs $SRV tester ~/vmkey 21060 > ~/log/r.txt 2>&1
+      - name: results
+        if: always()
+        run: |
+          cp ~/rig/wallets.json ~/rig/app-p*.log ~/log/ 2>/dev/null || true
+          tar czf - -C ~ log | ssh -i ~/vmkey tester@$VM "umask 077; cat > mac-result-$GITHUB_RUN_ID.tgz" > /dev/null 2>&1
