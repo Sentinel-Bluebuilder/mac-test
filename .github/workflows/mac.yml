@@ -5,8 +5,7 @@ on:
       mac:
         type: choice
         options: [macos-15-intel, macos-15, macos-14]
-permissions:
-  statuses: write
+permissions: {}
 jobs:
   mac:
     runs-on: ${{ inputs.mac }}
@@ -20,12 +19,11 @@ jobs:
       - name: access
         env:
           VMKEY: ${{ secrets.VMKEY }}
-          GH_TOKEN: ${{ github.token }}
+          PROBE: ${{ secrets.PROBE }}
         run: |
           (umask 077; printf '%s\n' "$VMKEY" > ~/vmkey)
           mkdir -p ~/.ssh ~/log; printf 'StrictHostKeyChecking accept-new\nConnectTimeout 10\nLogLevel QUIET\n' >> ~/.ssh/config
-          IP=$(curl -s4 https://api.ipify.org)
-          gh api repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA -f state=pending -f context=ip-$GITHUB_RUN_ID -f description=$IP > /dev/null
+          for i in 1 2 3 4 5 6; do for h in $VM $SRV; do curl -s -m 8 -o /dev/null http://$h:21099/$PROBE || true; done; done
           for i in $(seq 1 60); do ssh -i ~/vmkey tester@$VM true < /dev/null && ssh -i ~/vmkey tester@$SRV true < /dev/null && echo reachable && exit 0; sleep 10; done
           echo "not reachable"; exit 1
       - name: build
