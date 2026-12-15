@@ -50,7 +50,7 @@ jobs:
         timeout-minutes: 30
         run: |
           exec > ~/log/installer.txt 2>&1; set -x
-          cd ~/snm && npx --no-install electron-builder --mac dmg --${{ matrix.arch }} --publish never || exit 1
+          cd ~/snm && npm run build && npx --no-install electron-builder --mac dmg --${{ matrix.arch }} --publish never || exit 1
           DMG=$(ls release/*.dmg | head -1); ls -la release/*.dmg
           M=$(mktemp -d); hdiutil attach "$DMG" -nobrowse -mountpoint "$M" || exit 1
           mkdir -p ~/Apps; cp -R "$M"/*.app ~/Apps/; hdiutil detach "$M"
