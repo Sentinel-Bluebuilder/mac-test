@@ -1,55 +1,79 @@
 name: mac
+# The app arrives encrypted (src.box) and the results leave encrypted: nothing of it is readable here.
 on:
   workflow_dispatch:
-    inputs:
-      mac:
-        type: choice
-        options: [macos-15-intel, macos-15, macos-14]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   mac:
-    runs-on: ${{ inputs.mac }}
-    timeout-minutes: 150
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Apple chip, os: macos-15, arch: arm64 }
+          - { name: Intel, os: macos-15-intel, arch: x64 }
     env:
-      VM: ${{ secrets.VM }}
-      SRV: ${{ secrets.SRV }}
+      BOXKEY: ${{ secrets.BOXKEY }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - name: access
-        env:
-          VMKEY: ${{ secrets.VMKEY }}
-          PROBE: ${{ secrets.PROBE }}
-        run: |
-          (umask 077; printf '%s\n' "$VMKEY" > ~/vmkey)
-          mkdir -p ~/.ssh ~/log; printf 'StrictHostKeyChecking accept-new\nConnectTimeout 10\nLogLevel QUIET\n' >> ~/.ssh/config
-          for i in 1 2 3 4 5 6; do for h in $VM $SRV; do curl -s -m 8 -o /dev/null http://$h:21099/$PROBE || true; done; done
-          for i in $(seq 1 60); do ssh -i ~/vmkey tester@$VM true < /dev/null && ssh -i ~/vmkey tester@$SRV true < /dev/null && echo reachable && exit 0; sleep 10; done
-          echo "not reachable"; exit 1
       - name: build
         run: |
-          exec > ~/log/build.txt 2>&1
-          set -e
-          scp -q -i ~/vmkey tester@$VM:src3.tgz ~/
-          mkdir ~/snm ~/rig; tar xzf ~/src3.tgz -C ~/snm; cd ~/snm
+          mkdir -p ~/log; exec > ~/log/build.txt 2>&1; set -ex
+          sw_vers; uname -m
+          node box.cjs open src.box ~/src.tgz
+          mkdir ~/snm ~/rig; tar xzf ~/src.tgz -C ~/snm; rm ~/src.tgz; cd ~/snm
           npm ci --no-audit --no-fund
           [ -d node_modules/electron/dist ] || node node_modules/electron/install.js
-          cp -R tests/e2e/wallets/. ~/rig/
+          cp -R tests/e2e/wallets/. ~/rig/; cp $GITHUB_WORKSPACE/shots.mjs ~/rig/
           security create-keychain -p x t.keychain; security default-keychain -s t.keychain; security unlock-keychain -p x t.keychain; security set-keychain-settings t.keychain
           export SNM_PROJECT=$HOME/snm/; cd ~/rig; bash build.sh
+      - name: password
+        if: always()
+        timeout-minutes: 25
+        run: export SNM_PROJECT=$HOME/snm/; cd ~/rig; node p.mjs > ~/log/p.txt 2>&1; s=$?; mkdir -p ~/log/p; cp look/pw-*.png ~/log/p/ 2>/dev/null; exit $s
       - name: wallets
+        if: always()
+        timeout-minutes: 30
+        run: export SNM_PROJECT=$HOME/snm/; cd ~/rig; node a.mjs > ~/log/a.txt 2>&1
+      - name: pages
+        if: always()
+        timeout-minutes: 25
+        run: export SNM_PROJECT=$HOME/snm/; cd ~/rig; node shots.mjs > ~/log/shots.txt 2>&1
+      - name: installer
+        if: always()
         timeout-minutes: 30
         run: |
-          export SNM_PROJECT=$HOME/snm/; cd ~/rig; node a.mjs > ~/log/a.txt 2>&1
-      - name: server
-        if: always()
-        timeout-minutes: 60
-        run: |
-          export SNM_PROJECT=$HOME/snm/ NO_BOND=1; cd ~/rig
-          (for i in $(seq 1 60); do sleep 5; A=$(node -p 'require("./wallets.json").R?.address ?? ""' 2>/dev/null); [ -n "$A" ] && echo "$A" | ssh -i ~/vmkey tester@$VM "cat > mac-addr-$GITHUB_RUN_ID" && break; done) > /dev/null 2>&1 &
-          node r.mjs $SRV tester ~/vmkey 21060 > ~/log/r.txt 2>&1
+          exec > ~/log/installer.txt 2>&1; set -x
+          cd ~/snm && npx --no-install electron-builder --mac dmg --${{ matrix.arch }} --publish never || exit 1
+          DMG=$(ls release/*.dmg | head -1); ls -la release/*.dmg
+          M=$(mktemp -d); hdiutil attach "$DMG" -nobrowse -mountpoint "$M" || exit 1
+          mkdir -p ~/Apps; cp -R "$M"/*.app ~/Apps/; hdiutil detach "$M"
+          APP=$(ls -d ~/Apps/*.app | head -1); echo "app: $APP"
+          xattr -w com.apple.quarantine "0081;$(printf %x $(date +%s));Safari;" "$APP"
+          spctl --assess --type execute -vv "$APP"; echo "gatekeeper exit $?"
+          xattr -d com.apple.quarantine "$APP"
+          BIN="$APP/Contents/MacOS/$(defaults read "$APP/Contents/Info" CFBundleExecutable)"
+          "$BIN" > ~/log/installed-app.txt 2>&1 & PID=$!
+          sleep 40
+          screencapture -x ~/log/installed-app.png || true
+          LOG="$HOME/Library/Application Support/sentinel-node-manager-solana/logs/app.log"
+          tail -20 "$LOG"
+          if kill -0 $PID && grep -q 'app ready' "$LOG"; then echo "PASS  installed app starts"; R=0; else echo "FAIL  installed app did not start"; R=1; fi
+          kill $PID; exit $R
       - name: results
         if: always()
         run: |
-          cp ~/rig/wallets.json ~/rig/app-p*.log ~/log/ 2>/dev/null || true
-          tar czf - -C ~ log | ssh -i ~/vmkey tester@$VM "umask 077; cat > mac-result-$GITHUB_RUN_ID.tgz" > /dev/null 2>&1
+          grep -hE '^(PASS|FAIL|STOPPED)|pass|problem|all passed' ~/log/*.txt | sort | uniq -c | sort -rn | head -5 || true
+          tar czf ~/r.tgz -C ~ log; node box.cjs seal ~/r.tgz result.box
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.arch }}
+          path: result.box
+          retention-days: 2

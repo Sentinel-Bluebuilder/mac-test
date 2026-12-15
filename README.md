@@ -1,3 +1,4 @@
 # mac-test
 
-A temporary start script that tests a desktop app on macOS. It is deleted after the test.
+A temporary test of a desktop app on GitHub's Macs. The app is in `src.box`, encrypted; the results are encrypted
+too. Nothing here is meant for use. This repository is deleted when the test is over.
